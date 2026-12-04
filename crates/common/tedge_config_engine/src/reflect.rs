@@ -12,7 +12,7 @@ use facet_reflect::Peek;
 use facet_reflect::Poke;
 
 /// Errors produced while navigating or mutating Facet-backed config DTOs.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ConfigError {
     #[error("Unknown config key: '{0}'")]
     UnknownKey(String),
@@ -26,6 +26,8 @@ pub enum ConfigError {
     NotAStruct { key: String, segment: String },
     #[error("Failed to parse value: {0}")]
     ParseError(String),
+    #[error("Invalid value for '{key}': {reason}")]
+    InvalidKeyValue { key: String, reason: String },
     #[error("{}", format_invalid_value(key, source_key, origin, value, reason))]
     InvalidValue {
         /// The key that was read
@@ -56,8 +58,31 @@ pub enum ConfigError {
     UnknownRootKey { key: String, root_key: String },
     #[error("'{key}' uses a from_root default ('{root_key}'), which is not allowed in the root config itself")]
     FromRootInRootConfig { key: String, root_key: String },
+    #[error("Mapper directories mappers/{first} and mappers/{second} both use the environment variable prefix {prefix}; rename one of them")]
+    EnvPrefixCollision {
+        first: String,
+        second: String,
+        prefix: String,
+    },
     #[error("A config source is already mounted at prefix '{0}'")]
     DuplicatePrefix(String),
+    #[error("Not writing '{key}', as the {cloud} configuration is still in tedge.toml; run 'tedge config upgrade' to move it to mappers/{cloud}/mapper.toml first")]
+    CloudConfigInTedgeToml { key: String, cloud: String },
+    #[error("Not writing {path}, as it has keys this schema doesn't know: {}", keys.join(", "))]
+    UnknownKeysInFile {
+        path: camino::Utf8PathBuf,
+        keys: Vec<String>,
+    },
+    #[error("Failed to write {path}: {reason}")]
+    WriteFile {
+        path: camino::Utf8PathBuf,
+        reason: String,
+    },
+    #[error("Failed to load {path}: {reason}")]
+    InvalidFile {
+        path: camino::Utf8PathBuf,
+        reason: String,
+    },
     #[error("I/O error: {0}")]
     IoError(String),
 }
@@ -151,38 +176,40 @@ pub fn config_unset<T: for<'a> Facet<'a>>(dto: &mut T, key: &str) -> Result<(), 
     poke_dotted_key(dto, key, FieldAction::Unset)
 }
 
-/// Applies the registered `add` semantics for the field at `key`.
+/// Applies the registered `add` semantics for the field at `key`, starting
+/// from `current`, the value `key` reads as
 pub fn config_add<T: for<'a> Facet<'a>>(
     dto: &mut T,
     key: &str,
+    current: Option<&str>,
     value: &str,
     registry: &AppendRemoveRegistry,
 ) -> Result<(), ConfigError> {
     validate_key(T::SHAPE, key)?;
-    let current = config_get(dto, key)?;
     let vtable = registry
         .get_for_key(T::SHAPE, key)
         .unwrap_or_else(|| panic!("No AppendRemoveItem registered for field '{key}'"));
-    let result = (vtable.append_str)(current.as_deref(), value)?;
+    let result = (vtable.append_str)(current, value)?;
     match result {
         Some(v) => config_set(dto, key, &v),
         None => config_unset(dto, key),
     }
 }
 
-/// Applies the registered `remove` semantics for the field at `key`.
+/// Applies the registered `remove` semantics for the field at `key`, starting
+/// from `current`, the value `key` reads as
 pub fn config_remove<T: for<'a> Facet<'a>>(
     dto: &mut T,
     key: &str,
+    current: Option<&str>,
     value: &str,
     registry: &AppendRemoveRegistry,
 ) -> Result<(), ConfigError> {
     validate_key(T::SHAPE, key)?;
-    let current = config_get(dto, key)?;
     let vtable = registry
         .get_for_key(T::SHAPE, key)
         .unwrap_or_else(|| panic!("No AppendRemoveItem registered for field '{key}'"));
-    let result = (vtable.remove_str)(current.as_deref(), value)?;
+    let result = (vtable.remove_str)(current, value)?;
     match result {
         Some(v) => config_set(dto, key, &v),
         None => config_unset(dto, key),
@@ -217,6 +244,30 @@ pub fn list_keys(shape: &'static Shape, prefix: &str) -> Vec<String> {
         .into_iter()
         .map(|e| e.key)
         .collect()
+}
+
+/// Lists the old names a config file may still use for keys, as dotted keys
+///
+/// These are fields renamed within their group, which keep their old name as
+/// a facet `alias` so files written before the rename still read.
+pub fn list_file_aliases(shape: &'static Shape, prefix: &str) -> Vec<String> {
+    let Some(fields) = get_struct_fields(shape) else {
+        return Vec::new();
+    };
+    let mut aliases = Vec::new();
+    for field in fields {
+        let inner_shape = match field.shape().def {
+            Def::Option(opt_def) => opt_def.t,
+            _ => field.shape(),
+        };
+        if is_config_group(inner_shape) {
+            let group_key = dotted_key(prefix, field_key_name(field));
+            aliases.extend(list_file_aliases(inner_shape, &group_key));
+        } else if let Some(alias) = field.alias {
+            aliases.push(dotted_key(prefix, alias));
+        }
+    }
+    aliases
 }
 
 /// Lists config keys with their help text and example values.
@@ -415,9 +466,27 @@ fn parse_to_value(
             .parse_from_str(value)
             // The value is parsed on its own, so the reflection path is always the
             // root of that value and adds nothing to the message
-            .map_err(|e| ConfigError::ParseError(format!("{}", e.kind)))?
+            .map_err(|e| {
+                let reason = e.kind.to_string();
+                ConfigError::ParseError(match enum_values(shape) {
+                    Some(values) => format!("{reason}, expected one of: {}", values.join(", ")),
+                    None => reason,
+                })
+            })?
             .build(),
     ))
+}
+
+/// The values a fieldless enum accepts, which facet's parse error doesn't list
+fn enum_values(shape: &Shape) -> Option<Vec<&'static str>> {
+    let facet::Type::User(facet::UserType::Enum(enum_type)) = shape.ty else {
+        return None;
+    };
+    let variants = enum_type.variants;
+    variants
+        .iter()
+        .all(|v| v.data.fields.is_empty())
+        .then(|| variants.iter().map(|v| v.effective_name()).collect())
 }
 
 /// Builds an all-unset group so a nested key has somewhere to live.
@@ -425,6 +494,7 @@ fn default_group(shape: &'static Shape) -> HeapValue<'static, false> {
     expect_reflect(expect_reflect(alloc_shape(shape).set_default()).build())
 }
 
+#[allow(unsafe_code)]
 fn alloc_shape(shape: &'static Shape) -> Partial<'static, false> {
     // SAFETY: `shape` is reached by walking the shape tree of a `Facet` type,
     // so it describes a real type
@@ -571,7 +641,7 @@ fn field_examples(field: &facet::Field) -> Vec<&'static str> {
     field
         .attributes
         .iter()
-        .filter(|a| a.ns == Some(attrs::NS) && a.key == "example")
+        .filter(|a| a.ns() == Some(attrs::NS) && a.key() == "example")
         .filter_map(|a| a.get_as::<&str>().copied())
         .collect()
 }
@@ -635,7 +705,7 @@ fn is_schema_root(shape: &Shape) -> bool {
     shape
         .attributes
         .iter()
-        .any(|a| a.ns == Some(attrs::NS) && a.key == "schema_root")
+        .any(|a| a.ns() == Some(attrs::NS) && a.key() == "schema_root")
 }
 
 fn list_keys_recursive(shape: &'static Shape, prefix: &str, entries: &mut Vec<KeyEntry>) {
