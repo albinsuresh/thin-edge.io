@@ -1,9 +1,8 @@
 use crate::Config;
-use crate::ErrChannel;
 use crate::MqttError;
 use crate::MqttMessage;
-use crate::PubChannel;
-use crate::SubChannel;
+use crate::SubChannelReceiver;
+use crate::SubChannelSender;
 use crate::TopicFilter;
 use futures::channel::mpsc;
 use futures::channel::oneshot;
@@ -14,6 +13,7 @@ use rumqttc::Event;
 use rumqttc::EventLoop;
 use rumqttc::Outgoing;
 use rumqttc::Packet;
+use rumqttc::Request;
 use rumqttc::SubscribeFilter;
 use std::collections::HashSet;
 use std::sync::atomic::AtomicUsize;
@@ -32,7 +32,7 @@ use tracing::Instrument;
 /// A connection to some MQTT server
 pub struct Connection {
     /// The channel of the input messages received by this connection.
-    pub received: mpsc::UnboundedReceiver<MqttMessage>,
+    pub received: SubChannelReceiver,
 
     /// The channel of the output messages to be published on this connection.
     pub published: mpsc::UnboundedSender<MqttMessage>,
@@ -115,21 +115,6 @@ impl SubscriberOps for SubscriberHandle {
 }
 
 impl Connection {
-    /// The stream of events received from this MQTT connection and forwarded to the client
-    pub fn sub_channel(&self) -> &impl SubChannel {
-        &self.received
-    }
-
-    /// The stream of actions sent by the client to this MQTT connection
-    pub fn pub_channel(&self) -> &impl PubChannel {
-        &self.published
-    }
-
-    /// The stream of errors received from this MQTT connection and forwarded to the client
-    pub fn err_channel(&self) -> &impl ErrChannel {
-        &self.errors
-    }
-
     /// Establish a connection to the MQTT broker defined by the given `config`.
     ///
     /// This connection is associated to an MQTT session with the given `name` and `subscription`.
@@ -161,19 +146,13 @@ impl Connection {
     ///     Connection::new(&config).await
     /// # }
     pub async fn new(config: &Config) -> Result<Connection, MqttError> {
-        let (received_sender, received_receiver) = mpsc::unbounded();
         let (published_sender, published_receiver) = mpsc::unbounded();
         let (error_sender, error_receiver) = mpsc::unbounded();
         let (pub_done_sender, pub_done_receiver) = oneshot::channel();
         let subscriptions = Arc::new(Mutex::new(config.subscriptions.clone()));
-
-        let (mqtt_client, event_loop) = Connection::open(
-            config,
-            received_sender.clone(),
-            error_sender.clone(),
-            subscriptions.clone(),
-        )
-        .await?;
+        let (received_receiver, mqtt_client, event_loop) =
+            Connection::open(config, error_sender.clone(), subscriptions.clone()).await?;
+        let received_sender = received_receiver.sender();
         let permits = Arc::new(Semaphore::new(1));
         let permit = permits.clone().acquire_owned().await.unwrap();
         let pub_count = Arc::new(AtomicUsize::new(0));
@@ -219,10 +198,9 @@ impl Connection {
 
     async fn open(
         config: &Config,
-        mut message_sender: mpsc::UnboundedSender<MqttMessage>,
         mut error_sender: mpsc::UnboundedSender<MqttError>,
         subscriptions: Arc<Mutex<TopicFilter>>,
-    ) -> Result<(AsyncClient, EventLoop), MqttError> {
+    ) -> Result<(SubChannelReceiver, AsyncClient, EventLoop), MqttError> {
         const INSECURE_MQTT_PORT: u16 = 1883;
         const SECURE_MQTT_PORT: u16 = 8883;
 
@@ -233,8 +211,14 @@ impl Connection {
             warn!(target: "MQTT", "Connecting on port 8883 for secure MQTT without a CA file");
         }
 
-        let mqtt_options = config.rumqttc_options()?;
+        let mut mqtt_options = config.rumqttc_options()?;
+        mqtt_options.set_manual_acks(true);
+
         let (mqtt_client, mut event_loop) = AsyncClient::new(mqtt_options, config.queue_capacity);
+        let message_receiver = SubChannelReceiver::new(mqtt_client.clone())
+            .with_max_inflight(config.queue_capacity)
+            .with_max_packet_size(config.max_packet_size);
+        let message_sender = message_receiver.sender();
 
         info!(target: "MQTT",
             "Connecting to broker: host={}:{}, session_name={:?}",
@@ -288,13 +272,7 @@ impl Connection {
 
                 Ok(Event::Incoming(Packet::Publish(msg))) => {
                     // Messages can be received before a sub ack
-                    // Errors on send are ignored: it just means the client has closed the receiving channel.
-                    if msg.payload.len() > config.max_packet_size {
-                        error!(target: "MQTT", "Dropping message received on topic {} with payload size {} that exceeds the maximum packet size of {}",
-                            msg.topic, msg.payload.len(), config.max_packet_size);
-                        continue;
-                    }
-                    let _ = message_sender.send(msg.into()).await;
+                    message_sender.send(msg).await;
                 }
 
                 Err(err) => {
@@ -322,7 +300,7 @@ impl Connection {
             }
         }
 
-        Ok((mqtt_client, event_loop))
+        Ok((message_receiver, mqtt_client, event_loop))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -330,7 +308,7 @@ impl Connection {
         mqtt_client: AsyncClient,
         config: Config,
         mut event_loop: EventLoop,
-        mut message_sender: mpsc::UnboundedSender<MqttMessage>,
+        message_sender: SubChannelSender,
         mut error_sender: mpsc::UnboundedSender<MqttError>,
         done: oneshot::Sender<()>,
         permits: Arc<Semaphore>,
@@ -340,6 +318,7 @@ impl Connection {
         let mut triggered_disconnect = false;
         let mut disconnect_permit = None;
         let mut awaiting_ack = HashSet::new();
+        let mut awaiting_rel = HashSet::new();
 
         loop {
             // Check if we are ready to disconnect. Due to ownership of the
@@ -347,9 +326,11 @@ impl Connection {
             // `event_loop.poll()`
             let remaining_events_empty =
                 // Are there any queued publishes?
-                pub_count.load(Ordering::SeqCst) == 0&&
+                pub_count.load(Ordering::SeqCst) == 0 &&
                 // And are any published messages awaiting acknowledgement?
-                event_loop.state.inflight() == 0;
+                event_loop.state.inflight() == 0 &&
+                // And are any received QoS2 messages awaiting PubRel
+                awaiting_rel.is_empty();
             if disconnect_permit.is_some() && !triggered_disconnect && remaining_events_empty {
                 // `sender_loop` is not running and we have no remaining
                 // publishes to process
@@ -377,14 +358,7 @@ impl Connection {
 
             match event {
                 Ok(Event::Incoming(Packet::Publish(msg))) => {
-                    if msg.payload.len() > config.max_packet_size {
-                        error!(target: "MQTT", "Dropping message received on topic {} with payload size {} that exceeds the maximum packet size of {}",
-                            msg.topic, msg.payload.len(), config.max_packet_size);
-                        continue;
-                    }
-                    // Errors on send are ignored: it just means the client has closed the receiving channel.
-                    // One has to continue the loop though, because rumqttc relies on this polling.
-                    let _ = message_sender.send(msg.into()).await;
+                    message_sender.send(msg).await;
                 }
 
                 Ok(Event::Incoming(Packet::ConnAck(ack))) => {
@@ -392,44 +366,55 @@ impl Connection {
                         error!(target: "MQTT", "Connection Error {err}");
                     } else {
                         info!(target: "MQTT", "Connection re-established");
+                        // Queue these requests on `event_loop.pending` rather than through
+                        // `mqtt_client`. The client's request queue is bounded, and only
+                        // `event_loop.poll()` in this loop takes requests out of it, so waiting
+                        // here for space in a queue that filled while the broker was down would
+                        // block forever. `poll()` sends `pending` before reading the queue.
                         if let Some(ref imsg_fn) = config.initial_message {
-                            // publish the initial message on connect
                             let message = imsg_fn.new_init_message();
-                            mqtt_client
-                                .publish(
-                                    message.topic.name.clone(),
-                                    message.qos,
-                                    message.retain,
-                                    message.payload_bytes().to_vec(),
-                                )
-                                .await?;
+                            let mut publish = rumqttc::Publish::new(
+                                message.topic.name.clone(),
+                                message.qos,
+                                message.payload_bytes(),
+                            );
+                            publish.retain = message.retain;
+                            event_loop.pending.push_back(Request::Publish(publish));
                         }
 
-                        if config.session_name.is_none() || !ack.session_present {
-                            // Workaround for  https://github.com/bytebeamio/rumqtt/issues/250
-                            // If session_name is not provided or if the broker session persistence
-                            // is not enabled or working, then re-subscribe
-
-                            let subscriptions = subscriptions.lock().unwrap().filters();
-                            // Need check here otherwise it will hang waiting for a SubAck, and none will come when there is no subscription.
-                            if subscriptions.is_empty() {
-                                break;
-                            }
-                            Connection::subscribe_to_topics(&mqtt_client, subscriptions).await?;
+                        // Re-subscribe even when the broker kept our session. The session
+                        // can lack a subscription: rumqttc drops a SUBSCRIBE that was not
+                        // acknowledged before the connection dropped, and a broker that
+                        // crashed restores the session from its last save. Re-subscribing
+                        // makes the broker resend the matching retained messages, as it does
+                        // on the first connection.
+                        let subscriptions = subscriptions.lock().unwrap().filters();
+                        // rumqttc rejects a SUBSCRIBE with no topics
+                        if !subscriptions.is_empty() {
+                            // Subscribe before sending the queued publishes, so that fewer
+                            // messages are missed
+                            event_loop.pending.push_front(Request::Subscribe(
+                                rumqttc::Subscribe::new_many(subscriptions),
+                            ));
                         }
                     }
                 }
 
                 Ok(Event::Incoming(Packet::Disconnect))
                 | Ok(Event::Outgoing(Outgoing::Disconnect)) => {
+                    message_sender.clear().await;
                     break;
                 }
 
                 Ok(Event::Outgoing(Outgoing::Publish(p))) => {
-                    if !awaiting_ack.contains(&p) {
+                    // QoS 0 messages all share the packet id 0 and are never
+                    // acknowledged, so they must not be tracked as awaiting one.
+                    if p == 0 || !awaiting_ack.contains(&p) {
                         pub_count.fetch_sub(1, Ordering::SeqCst);
                     }
-                    awaiting_ack.insert(p);
+                    if p != 0 {
+                        awaiting_ack.insert(p);
+                    }
                 }
 
                 Ok(Event::Incoming(Packet::PubAck(p))) => {
@@ -438,6 +423,14 @@ impl Connection {
 
                 Ok(Event::Incoming(Packet::PubComp(p))) => {
                     awaiting_ack.remove(&p.pkid);
+                }
+
+                Ok(Event::Outgoing(Outgoing::PubRec(pkid))) => {
+                    awaiting_rel.insert(pkid);
+                }
+
+                Ok(Event::Incoming(Packet::PubRel(p))) => {
+                    awaiting_rel.remove(&p.pkid);
                 }
 
                 Err(err) => {

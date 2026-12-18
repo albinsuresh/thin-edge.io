@@ -1,6 +1,6 @@
 use crate::*;
+use assert_matches::assert_matches;
 use futures::SinkExt;
-use futures::StreamExt;
 use std::convert::TryInto;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -63,7 +63,7 @@ fn message(t: &str, p: &str) -> MqttMessage {
     MqttMessage::new(&topic, payload)
 }
 
-async fn next_message(received: &mut (impl StreamExt<Item = MqttMessage> + Unpin)) -> MaybeMessage {
+async fn next_message(received: &mut SubChannelReceiver) -> MaybeMessage {
     match tokio::time::timeout(TIMEOUT, received.next()).await {
         Ok(Some(msg)) => MaybeMessage::Next(msg),
         Ok(None) => MaybeMessage::Eos,
@@ -328,6 +328,39 @@ async fn ensure_that_all_messages_are_sent_before_disconnect() -> Result<(), any
 
     // Wait for all the messages to be actually sent
     // before the runtime is shutdown dropping the mqtt sender loop.
+    tokio::time::timeout(Duration::from_secs(5), con.close())
+        .await
+        .expect("MQTT channel should close");
+
+    mqtt_tests::assert_received(
+        &mut messages,
+        TIMEOUT,
+        vec!["datum 1", "datum 2", "datum 3"],
+    )
+    .await;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn ensure_that_qos0_messages_do_not_block_disconnect() -> Result<(), anyhow::Error> {
+    let broker = mqtt_tests::test_mqtt_broker();
+    let topic = uniquify!("data/topic");
+    let mut messages = broker.messages_published_on(topic).await;
+
+    let mqtt_config = Config::default().with_port(broker.port);
+
+    let topic = Topic::new_unchecked(topic);
+    let mut con = Connection::new(&mqtt_config).await.expect("a connection");
+
+    // QoS 0 messages all share the packet id 0 and are never acknowledged
+    for payload in ["datum 1", "datum 2", "datum 3"] {
+        con.published
+            .send(MqttMessage::new(&topic, payload).with_qos(QoS::AtMostOnce))
+            .await
+            .expect("message sent");
+    }
+
     tokio::time::timeout(Duration::from_secs(5), con.close())
         .await
         .expect("MQTT channel should close");
@@ -676,4 +709,444 @@ fn zero_connection_timeout_disables_timeout() {
 
     let config = Config::default().with_connection_timeout(Duration::from_secs(10));
     assert_eq!(config.connection_timeout, Some(Duration::from_secs(10)));
+}
+
+#[rstest::rstest]
+#[case::qos0_qos1(QoS::AtMostOnce, QoS::AtLeastOnce)]
+#[case::qos1_qos1(QoS::AtLeastOnce, QoS::AtLeastOnce)]
+#[case::qos2_qos1(QoS::ExactlyOnce, QoS::AtLeastOnce)]
+#[case::qos0_qos2(QoS::AtMostOnce, QoS::ExactlyOnce)]
+#[case::qos1_qos2(QoS::AtLeastOnce, QoS::ExactlyOnce)]
+#[case::qos2_qos2(QoS::ExactlyOnce, QoS::ExactlyOnce)]
+#[tokio::test]
+async fn pub_sub_with_specific_qos(#[case] pub_qos: QoS, #[case] sub_qos: QoS) {
+    let broker = mqtt_tests::test_mqtt_broker();
+    let topic = format!("{pub_qos:?}_{sub_qos:?}_{}", uniquify!("a/test/topic"));
+    let mqtt_config = Config::default()
+        .with_port(broker.port)
+        .with_subscriptions(TopicFilter::with_qos(&topic, sub_qos).unwrap());
+
+    let mut con = Connection::new(&mqtt_config).await.unwrap();
+
+    // Whatever the QoS used to publish a message
+    let pub_topic = topic.clone();
+    tokio::spawn(async move {
+        broker
+            .publish_with_opts(&pub_topic, "msg", pub_qos, false)
+            .await
+            .unwrap()
+    });
+
+    // That message is expected to be received with a QoS not higher than the QoS of the subscription
+    // With mosquitto:
+    let _expected_qos = if pub_qos <= sub_qos { pub_qos } else { sub_qos };
+    // With rumqttd:
+    let expected_qos = sub_qos;
+
+    assert_eq!(
+        MaybeMessage::Next(message(&topic, "msg").with_qos(expected_qos)),
+        next_message(&mut con.received).await
+    );
+}
+
+#[rstest::rstest]
+#[case::qos_1(QoS::AtLeastOnce)]
+#[case::qos_2(QoS::ExactlyOnce)]
+#[tokio::test]
+async fn messages_not_consumed_are_received_again_by_the_next_connection(#[case] qos: QoS) {
+    let broker = mqtt_tests::test_mqtt_broker();
+    let topic = format!("{qos:?}_{}", uniquify!("a/test/topic"));
+    let session_name = format!("{qos:?}_{}", uniquify!("test_client"));
+    let mqtt_config = Config::default()
+        .with_port(broker.port)
+        .with_session_name(session_name)
+        .with_subscriptions(TopicFilter::with_qos(&topic, qos).unwrap());
+
+    // Two messages are received, but only the first one is consumed
+    let mut con = Connection::new(&mqtt_config).await.unwrap();
+    broker.publish(&topic, "msg 1").await.unwrap();
+    broker.publish(&topic, "msg 2").await.unwrap();
+    assert_eq!(
+        MaybeMessage::Next(message(&topic, "msg 1").with_qos(qos)),
+        next_message(&mut con.received).await
+    );
+
+    // Disconnect and reconnect, meantime a 3rd message has been published
+    con.close().await;
+    broker.publish(&topic, "msg 3").await.unwrap();
+    let mut con = Connection::new(&mqtt_config).await.unwrap();
+
+    // The second message has not been acknowledged, so the broker sends it again
+    assert_eq!(
+        MaybeMessage::Next(message(&topic, "msg 2").with_qos(qos)),
+        next_message(&mut con.received).await
+    );
+
+    // The 3rd message can be consumed then
+    assert_eq!(
+        MaybeMessage::Next(message(&topic, "msg 3").with_qos(qos)),
+        next_message(&mut con.received).await
+    );
+}
+
+#[tokio::test]
+async fn a_full_queue_still_lets_the_connection_publish_and_close() {
+    let broker = mqtt_tests::test_mqtt_broker();
+    let input_topic = uniquify!("an/input/topic");
+    let output_topic = uniquify!("an/output/topic");
+    let session_name = uniquify!("test_client");
+    let queue_capacity = 10;
+    let mqtt_config = Config::default()
+        .with_port(broker.port)
+        .with_session_name(session_name)
+        .with_queue_capacity(queue_capacity)
+        .with_subscriptions(TopicFilter::with_qos(input_topic, QoS::AtLeastOnce).unwrap());
+    let mut con = Connection::new(&mqtt_config).await.unwrap();
+    let peer_config = Config::default()
+        .with_port(broker.port)
+        .with_subscriptions(TopicFilter::with_qos(output_topic, QoS::AtLeastOnce).unwrap());
+    let mut peer = Connection::new(&peer_config).await.unwrap();
+
+    // Many messages are received but not consumed, filling the input queue
+    for i in 0..(queue_capacity * 2) {
+        broker
+            .publish(input_topic, &format!("msg {i}"))
+            .await
+            .unwrap();
+    }
+
+    // The connection can publish messages, despite not consuming messages
+    con.published
+        .send(message(output_topic, "hello peer"))
+        .await
+        .unwrap();
+    assert_eq!(
+        MaybeMessage::Next(message(output_topic, "hello peer")),
+        next_message(&mut peer.received).await
+    );
+
+    // The connection can disconnect, despite not consuming messages
+    con.close().await;
+
+    // When the connection is re-established
+    // all the messages are re-received ready to be consumed
+    let mut con = Connection::new(&mqtt_config).await.unwrap();
+    for i in 0..(queue_capacity * 2) {
+        let expected_payload = format!("msg {i}");
+        assert_eq!(
+            MaybeMessage::Next(message(input_topic, &expected_payload)),
+            next_message(&mut con.received).await
+        );
+    }
+}
+
+#[tokio::test]
+async fn oversized_messages_are_discarded() {
+    let broker = mqtt_tests::test_mqtt_broker();
+    let topic = uniquify!("a/test/topic");
+    let payload = "0123456789";
+    let oversize_payload = "01234567890123456789";
+    let max_packet_size = payload.len();
+    let mqtt_config = Config::default()
+        .with_port(broker.port)
+        .with_max_packet_size(max_packet_size)
+        .with_subscriptions(TopicFilter::with_qos(topic, QoS::AtLeastOnce).unwrap());
+    let mut con = Connection::new(&mqtt_config).await.unwrap();
+
+    // Oversized messages are discarded
+    broker.publish(topic, oversize_payload).await.unwrap();
+    assert_eq!(MaybeMessage::Timeout, next_message(&mut con.received).await);
+
+    // Without blocking regular messages
+    broker.publish(topic, payload).await.unwrap();
+    assert_eq!(
+        MaybeMessage::Next(message(topic, payload)),
+        next_message(&mut con.received).await
+    );
+}
+
+#[tokio::test]
+async fn oversized_messages_are_acknowledged() {
+    let broker = mqtt_tests::test_mqtt_broker();
+    let topic = uniquify!("a/test/topic");
+    let session_name = uniquify!("test-client");
+    let payload = "0123456789";
+    let oversized_payload = "01234567890123456789";
+    let max_packet_size = payload.len();
+    let mqtt_config = Config::default()
+        .with_port(broker.port)
+        .with_session_name(session_name)
+        .with_max_packet_size(max_packet_size)
+        .with_subscriptions(TopicFilter::with_qos(topic, QoS::AtLeastOnce).unwrap());
+    let mut con = Connection::new(&mqtt_config).await.unwrap();
+
+    // Oversized messages are discarded
+    broker.publish(topic, oversized_payload).await.unwrap();
+    assert_eq!(MaybeMessage::Timeout, next_message(&mut con.received).await);
+    con.close().await;
+
+    // To check that the oversized message has been properly acknowledged.
+    // - we publish a witness message
+    // - and reconnect with the same session name
+    // - using a max packet size large enough to accept the previously oversized payload.
+    broker.publish(topic, payload).await.unwrap();
+    let mqtt_config = mqtt_config.with_max_packet_size(oversized_payload.len() * 2);
+    let mut con = Connection::new(&mqtt_config).await.unwrap();
+
+    // Only the witness message should be received then
+    assert_eq!(
+        MaybeMessage::Next(message(topic, payload)),
+        next_message(&mut con.received).await
+    );
+    assert_eq!(MaybeMessage::Timeout, next_message(&mut con.received).await);
+}
+
+#[tokio::test]
+async fn resubscribes_after_reconnect_when_a_subscription_was_not_acknowledged() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut broker, con) = connect_with_session(&listener).await;
+
+    // The broker goes down after receiving the SUBSCRIBE, but before sending a SubAck
+    let topic = "a/new/topic";
+    timeout(
+        FAKE_BROKER_TIMEOUT,
+        con.subscriptions.subscribe_many([topic.to_owned()]),
+    )
+    .await
+    .expect("subscription request to be queued")
+    .unwrap();
+    let subscribe = broker.next_subscribe().await.unwrap();
+    assert_eq!(topics_of(&subscribe), [topic]);
+    drop(broker);
+
+    // On restart, the broker has kept the session, but not the lost subscription
+    let mut broker = FakeBroker::accept(&listener).await;
+    broker.connack(true).await;
+    let subscribe = broker.next_subscribe().await.unwrap();
+    assert_eq!(topics_of(&subscribe), [topic]);
+}
+
+#[tokio::test]
+async fn resubscribes_after_reconnect_when_the_broker_kept_the_session() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut broker, con) = connect_with_session(&listener).await;
+
+    let topic = "a/new/topic";
+    timeout(
+        FAKE_BROKER_TIMEOUT,
+        con.subscriptions.subscribe_many([topic.to_owned()]),
+    )
+    .await
+    .expect("subscription request to be queued")
+    .unwrap();
+    let subscribe = broker.next_subscribe().await.unwrap();
+    broker.suback(&subscribe).await;
+    drop(broker);
+
+    // A broker that crashed restores its session from its last save, which can
+    // be older than the SubAck
+    let mut broker = FakeBroker::accept(&listener).await;
+    broker.connack(true).await;
+    let subscribe = broker.next_subscribe().await.unwrap();
+    assert_eq!(topics_of(&subscribe), [topic]);
+}
+
+#[tokio::test]
+async fn resubscribes_and_sends_initial_message_after_reconnect_with_a_full_queue() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let topic = "a/topic";
+    let mqtt_config = Config::default()
+        .with_port(port)
+        .with_session_name(uniquify!("test-client"))
+        .with_queue_capacity(2)
+        .with_subscriptions(topic.try_into().unwrap())
+        .with_initial_message(|| MqttMessage::new(&Topic::new_unchecked("init"), "up"));
+
+    let connection = tokio::spawn(async move { Connection::new(&mqtt_config).await });
+    let mut broker = FakeBroker::accept(&listener).await;
+    broker.connack(false).await;
+    let subscribe = broker.next_subscribe().await.unwrap();
+    broker.suback(&subscribe).await;
+    let mut con = timeout(FAKE_BROKER_TIMEOUT, connection)
+        .await
+        .expect("connection to be established")
+        .unwrap()
+        .unwrap();
+    drop(broker);
+
+    // While the broker is down, these publishes fill the client's request queue
+    let out = Topic::new_unchecked("out");
+    for i in 0..50 {
+        timeout(
+            FAKE_BROKER_TIMEOUT,
+            con.published.send(MqttMessage::new(&out, format!("{i}"))),
+        )
+        .await
+        .expect("message to be queued")
+        .unwrap();
+    }
+
+    let mut broker = FakeBroker::accept(&listener).await;
+    broker.connack(true).await;
+    let subscribe = broker.next_subscribe().await.unwrap();
+    assert_eq!(topics_of(&subscribe), [topic]);
+    let initial_message = broker
+        .next_matching(|packet| match packet {
+            rumqttc::Packet::Publish(publish) if publish.topic == "init" => Some(publish),
+            _ => None,
+        })
+        .await;
+    assert!(initial_message.is_some(), "Initial message was not sent");
+}
+
+#[tokio::test]
+async fn connection_without_session_or_subscriptions_survives_reconnects() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mqtt_config = Config::default().with_port(port).with_no_session();
+
+    let connection = tokio::spawn(async move { Connection::new(&mqtt_config).await });
+    let mut broker = FakeBroker::accept(&listener).await;
+    broker.connack(false).await;
+    let mut con = timeout(FAKE_BROKER_TIMEOUT, connection)
+        .await
+        .expect("connection to be established")
+        .unwrap()
+        .unwrap();
+
+    for _ in 0..2 {
+        drop(broker);
+        broker = FakeBroker::accept(&listener).await;
+        broker.connack(false).await;
+    }
+    let topic = Topic::new_unchecked("a/topic");
+    timeout(
+        FAKE_BROKER_TIMEOUT,
+        con.published
+            .send(MqttMessage::new(&topic, "after reconnect")),
+    )
+    .await
+    .expect("message to be queued")
+    .unwrap();
+    let publish = broker.next_publish().await.unwrap();
+    assert_eq!(publish.topic, topic.name);
+}
+
+async fn connect_with_session(listener: &tokio::net::TcpListener) -> (FakeBroker, Connection) {
+    let port = listener.local_addr().unwrap().port();
+    let mqtt_config = Config::default()
+        .with_port(port)
+        .with_session_name(uniquify!("test-client"));
+    let connection = tokio::spawn(async move { Connection::new(&mqtt_config).await });
+    let mut broker = FakeBroker::accept(listener).await;
+    broker.connack(false).await;
+    let con = timeout(FAKE_BROKER_TIMEOUT, connection)
+        .await
+        .expect("connection to be established")
+        .unwrap()
+        .unwrap();
+    (broker, con)
+}
+
+fn topics_of(subscribe: &rumqttc::Subscribe) -> Vec<&str> {
+    subscribe.filters.iter().map(|f| f.path.as_str()).collect()
+}
+
+const FAKE_BROKER_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct FakeBroker {
+    stream: tokio::net::TcpStream,
+    buffer: bytes::BytesMut,
+}
+
+impl FakeBroker {
+    async fn accept(listener: &tokio::net::TcpListener) -> Self {
+        let (stream, _) = timeout(FAKE_BROKER_TIMEOUT, listener.accept())
+            .await
+            .expect("client to connect")
+            .unwrap();
+        let mut broker = FakeBroker {
+            stream,
+            buffer: bytes::BytesMut::new(),
+        };
+        let connect = timeout(FAKE_BROKER_TIMEOUT, broker.next_packet()).await;
+        assert_matches!(connect, Ok(Some(rumqttc::Packet::Connect(..))));
+        broker
+    }
+
+    async fn connack(&mut self, session_present: bool) {
+        let mut out = bytes::BytesMut::new();
+        rumqttc::ConnAck::new(rumqttc::ConnectReturnCode::Success, session_present)
+            .write(&mut out)
+            .unwrap();
+        self.send(out).await;
+    }
+
+    async fn suback(&mut self, subscribe: &rumqttc::Subscribe) {
+        let granted = subscribe
+            .filters
+            .iter()
+            .map(|f| rumqttc::SubscribeReasonCode::Success(f.qos))
+            .collect();
+        let mut out = bytes::BytesMut::new();
+        rumqttc::SubAck::new(subscribe.pkid, granted)
+            .write(&mut out)
+            .unwrap();
+        self.send(out).await;
+    }
+
+    async fn send(&mut self, packet: bytes::BytesMut) {
+        use tokio::io::AsyncWriteExt;
+        timeout(FAKE_BROKER_TIMEOUT, self.stream.write_all(&packet))
+            .await
+            .expect("client to read the packet")
+            .unwrap();
+    }
+
+    async fn next_subscribe(&mut self) -> Option<rumqttc::Subscribe> {
+        self.next_matching(|packet| match packet {
+            rumqttc::Packet::Subscribe(subscribe) => Some(subscribe),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn next_publish(&mut self) -> Option<rumqttc::Publish> {
+        self.next_matching(|packet| match packet {
+            rumqttc::Packet::Publish(publish) => Some(publish),
+            _ => None,
+        })
+        .await
+    }
+
+    // Skips packets until `f` returns `Some`, giving up after FAKE_BROKER_TIMEOUT
+    async fn next_matching<T>(
+        &mut self,
+        mut f: impl FnMut(rumqttc::Packet) -> Option<T>,
+    ) -> Option<T> {
+        let receive = async {
+            loop {
+                if let Some(matched) = f(self.next_packet().await?) {
+                    return Some(matched);
+                }
+            }
+        };
+        timeout(FAKE_BROKER_TIMEOUT, receive).await.ok().flatten()
+    }
+
+    async fn next_packet(&mut self) -> Option<rumqttc::Packet> {
+        use tokio::io::AsyncReadExt;
+        loop {
+            match rumqttc::Packet::read(&mut self.buffer, 1024 * 1024) {
+                Ok(packet) => return Some(packet),
+                Err(rumqttc::Error::InsufficientBytes(_)) => {
+                    if self.stream.read_buf(&mut self.buffer).await.ok()? == 0 {
+                        return None;
+                    }
+                }
+                Err(err) => panic!("Invalid MQTT packet: {err}"),
+            }
+        }
+    }
 }

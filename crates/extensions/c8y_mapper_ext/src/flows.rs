@@ -36,7 +36,6 @@ impl C8yMapperBuilder {
         self.config
             .topics
             .patterns()
-            .iter()
             .filter(|topic| filter.accept_topic_name(topic))
             .cloned()
             .collect()
@@ -147,6 +146,10 @@ topic = "{errors_topic}"
             r#"version = "{version}"
 
 input.mqtt.topics = {input_topics:?}
+
+# The alarms published to {internal_alarms} are consumed back by this flow
+# to reconcile the alarms on restart, so this loop is expected
+expect_loop = true
 
 config = {{ topic_root = "{topic_prefix}", c8y_prefix = "{c8y_prefix}" }}
 

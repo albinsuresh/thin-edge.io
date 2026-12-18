@@ -2,7 +2,11 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::defaults::validate_root_dependencies;
+use crate::defaults::EnvNote;
+use crate::defaults::ResolvedValue;
+use crate::defaults::RootRead;
 use crate::defaults::RootResolver;
+use crate::defaults::ValueOrigin;
 use crate::ops::Action;
 use crate::ops::ConfigOps;
 use crate::reflect::ConfigError;
@@ -31,8 +35,8 @@ impl FederatedConfig {
 
     /// Adds a source under `prefix`; longer prefixes are matched first.
     ///
-    /// A source using `from_root` defaults can only be mounted once the root
-    /// config (empty prefix) is mounted, and every `from_root` reference is
+    /// A source with root references (see `RootDependency`) can only be mounted
+    /// once the root config (empty prefix) is mounted, and every reference is
     /// checked against the root config's keys, so a schema referencing a
     /// nonexistent root key is a mount-time error rather than a value that
     /// silently reads as unset.
@@ -67,45 +71,75 @@ impl FederatedConfig {
         Ok(())
     }
 
-    /// Reads values explicitly set in the mounted source.
-    pub fn get(&self, full_key: &str) -> Result<Option<String>, ConfigError> {
-        let (mount, local_key) = self.route(full_key)?;
-        mount
-            .source
-            .get(&local_key)
-            .map_err(|e| self.contextualize(full_key, e))
-    }
-
     /// Reads the effective value, including defaults that may fall back to root config.
     pub fn read(&self, full_key: &str) -> Result<Option<String>, ConfigError> {
+        Ok(self.resolve(full_key)?.map(|resolved| resolved.value))
+    }
+
+    /// Reads the effective value along with where it came from
+    ///
+    /// The source key is a full key, such as `mappers.c8y.url`. For a value
+    /// inherited from the root config, the origin is where the root config got
+    /// that value, so the origin is never [ValueOrigin::Root].
+    pub fn resolve(&self, full_key: &str) -> Result<Option<ResolvedValue>, ConfigError> {
         let (mount, local_key) = self.route(full_key)?;
         let root_mount = self.root_mount();
-        let resolve_root = |key: &str| match root_mount {
-            Some(m) => m.source.read(key, None),
-            None => Ok(None),
+        let resolve_root = |key: &str, read: RootRead| match (root_mount, read) {
+            (Some(m), RootRead::WithDefaults) => m.source.read(key, None),
+            (Some(m), RootRead::Explicit) => m.source.read_explicit(key),
+            (None, _) => Ok(None),
         };
-        // The root config has no `from_root` defaults of its own (mount
+        // The root config has no root references of its own (mount
         // rejects them), so it never needs (and must not recurse into) a
         // root resolver. Without a root mount no resolver is offered, so a
-        // `from_root` default fails loudly instead of reading as unset.
+        // root reference fails loudly instead of reading as unset.
         let resolver: RootResolver = if mount.prefix.is_empty() || root_mount.is_none() {
             None
         } else {
             Some(&resolve_root)
         };
+        let resolved = mount
+            .source
+            .resolve(&local_key, resolver)
+            .map_err(|e| self.contextualize(full_key, e))?;
+        let Some(resolved) = resolved else {
+            return Ok(None);
+        };
+        let (source_key, origin) = match (resolved.origin, root_mount) {
+            (ValueOrigin::Root, Some(root)) => {
+                let in_root = root
+                    .source
+                    .resolve(&resolved.source_key, None)?
+                    .expect("the root config just supplied a value for this key");
+                (in_root.source_key, in_root.origin)
+            }
+            (origin, _) => (format!("{}{}", mount.prefix, resolved.source_key), origin),
+        };
+        Ok(Some(ResolvedValue {
+            value: resolved.value,
+            source_key,
+            origin,
+        }))
+    }
+
+    /// Returns the environment variables for `full_key` that did not give
+    /// `full_key` its value, as described on [ConfigOps::env_notes]
+    pub fn env_notes(&self, full_key: &str) -> Result<Vec<EnvNote>, ConfigError> {
+        let (mount, local_key) = self.route(full_key)?;
         mount
             .source
-            .read(&local_key, resolver)
+            .env_notes(&local_key)
             .map_err(|e| self.contextualize(full_key, e))
     }
 
     /// Routes a write operation to the mounted source and persists that source.
-    pub fn mutate(&mut self, full_key: &str, action: Action) -> Result<(), ConfigError> {
+    pub async fn mutate(&mut self, full_key: &str, action: Action) -> Result<(), ConfigError> {
         let err_key = full_key.to_owned();
         let (mount, local_key) = self.route_mut(full_key)?;
         mount
             .source
             .mutate(&local_key, action)
+            .await
             .map_err(|e| Self::contextualize_with(&err_key, e, &self.config_dir, &self.mounts))
     }
 
@@ -168,6 +202,11 @@ impl FederatedConfig {
     ) -> ConfigError {
         match err {
             ConfigError::UnknownKey(_) => make_unknown_key_error(full_key, config_dir, mounts),
+            // The source only knows its local key, which isn't what the user typed
+            ConfigError::ParseError(reason) => ConfigError::InvalidKeyValue {
+                key: full_key.to_owned(),
+                reason,
+            },
             other => other,
         }
     }

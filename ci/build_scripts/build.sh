@@ -58,6 +58,7 @@ Flags:
     --build-with <auto|zig|clang|native>    Choose which tooling to use to build the binaries. If set to 'auto',
                                             then the build tool will be selected based on the binary
     --bin <name>    Override which binary to build. By default the binaries form the package_list.sh will be used
+    --features <list>   Cargo features to enable, e.g. 'tedge/mapper-config'
     --glibc-version <version>   GLIBC version to use when compiling for libc targets
     --profile <release|debug|dev-stripped>   Cargo build profile to use. Defaults to release. Use 'debug' for unoptimized builds with debug info, or 'dev-stripped' for unoptimized builds with symbols stripped
     --skip-build    Skip building the binaries and only package them (e.g. just create the linux packages)
@@ -133,6 +134,10 @@ do
             ;;
         --bin)
             OVERRIDE_BINARIES=( "$2" )
+            shift
+            ;;
+        --features)
+            COMMON_BUILD_OPTIONS+=("--features" "$2")
             shift
             ;;
         --toolchain)
@@ -216,10 +221,11 @@ install_zig_tools() {
     ZIGLANG_BIN=(
         zig
     )
-    if ! zig --help &>/dev/null; then
-        if ! python3 -m ziglang --help &>/dev/null; then
-            PIP_ROOT_USER_ACTION=ignore pip3 install ziglang --break-system-packages 2>/dev/null || PIP_ROOT_USER_ACTION=ignore pip3 install ziglang
-        fi
+    # cargo-zigbuild prefers the ziglang Python package to a zig binary on the PATH,
+    # so if the package is installed, its version has to be supported too
+    if python3 -m ziglang version &>/dev/null || ! zig version &>/dev/null; then
+        # zig 0.15 crashes when linking the macOS binaries
+        PIP_ROOT_USER_ACTION=ignore pip3 install "ziglang>=0.16,<0.18" --break-system-packages 2>/dev/null || PIP_ROOT_USER_ACTION=ignore pip3 install "ziglang>=0.16,<0.18"
         ZIGLANG_BIN=(
             python3
             -m
@@ -248,6 +254,20 @@ build() {
             cargo $TOOLCHAIN build "$@"
             ;;
     esac
+}
+
+configure_macos_cross_compile() {
+    target="$1"
+
+    # zig does not include the Apple frameworks, so link against stubs which list the symbols that are used
+    target_env=$(echo "$target" | tr '[:lower:]-' '[:upper:]_')
+    export "CARGO_TARGET_${target_env}_RUSTFLAGS=-L framework=$PWD/ci/build_scripts/macos-frameworks"
+
+    # zig ignores the minimum macOS version requested by rustc, and defaults to a much newer one.
+    # rustc prints its minimum version as MACOSX_DEPLOYMENT_TARGET=<version>
+    # shellcheck disable=SC2086
+    deployment_target=$(rustc $TOOLCHAIN --print deployment-target --target "$target")
+    export "${deployment_target?}"
 }
 
 get_build_tool_for_binary() {
@@ -289,7 +309,10 @@ mkdir -p "$ARTIFACT_DIR"
 
 if [ "$BUILD_PROFILE" = "release" ]; then
     COMMON_BUILD_OPTIONS+=("--release")
-elif [ "$BUILD_PROFILE" != "debug" ]; then
+elif [ "$BUILD_PROFILE" = "debug" ]; then
+    # The unstripped binaries are hundreds of MB, so the (uncompressed) packages are large and slow to install
+    echo "WARNING: The 'debug' profile keeps debug info in the packaged binaries. Use 'dev-stripped' for much smaller packages unless you need it" >&2
+else
     COMMON_BUILD_OPTIONS+=("--profile" "$BUILD_PROFILE")
 fi
 
@@ -299,7 +322,7 @@ install_clang_if_required() {
     # note: clang is required by bindgen
     if command -V ldconfig >/dev/null 2>&1; then
         # linux
-        if ! ldconfig -p 2>/dev/null | grep -q "libclang.*\.so"; then
+        if ! grep -q "libclang.*\.so" < <(ldconfig -p 2>/dev/null); then
             # shellcheck disable=SC2086
             ./mk/install-build-tools.sh $TOOLCHAIN --target="$BINARY_TARGET"
         fi
@@ -365,6 +388,11 @@ if [ "$BUILD" = 1 ] && [ ${#BINARIES[@]} -gt 0 ]; then
                         # riscv is a newer processor so the minimum glibc version is higher than for other targets
                         if [ -n "$RISCV_GLIBC_VERSION" ]; then
                             BINARY_TARGET="${BINARY_TARGET}.${RISCV_GLIBC_VERSION}"
+                        fi
+                        ;;
+                    *-apple-darwin)
+                        if [ "$(uname -s)" != "Darwin" ]; then
+                            configure_macos_cross_compile "$BINARY_TARGET"
                         fi
                         ;;
                     *gnu*)

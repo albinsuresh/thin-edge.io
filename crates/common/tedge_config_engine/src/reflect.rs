@@ -12,7 +12,7 @@ use facet_reflect::Peek;
 use facet_reflect::Poke;
 
 /// Errors produced while navigating or mutating Facet-backed config DTOs.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ConfigError {
     #[error("Unknown config key: '{0}'")]
     UnknownKey(String),
@@ -26,6 +26,8 @@ pub enum ConfigError {
     NotAStruct { key: String, segment: String },
     #[error("Failed to parse value: {0}")]
     ParseError(String),
+    #[error("Invalid value for '{key}': {reason}")]
+    InvalidKeyValue { key: String, reason: String },
     #[error("{}", format_invalid_value(key, source_key, origin, value, reason))]
     InvalidValue {
         /// The key that was read
@@ -54,10 +56,40 @@ pub enum ConfigError {
     NoRootConfig { key: String, root_key: String },
     #[error("'{key}' falls back to '{root_key}', which is not a key in the root config")]
     UnknownRootKey { key: String, root_key: String },
-    #[error("'{key}' uses a from_root default ('{root_key}'), which is not allowed in the root config itself")]
+    #[error("'{key}' falls back to the root config key '{root_key}', which is not allowed in the root config itself")]
     FromRootInRootConfig { key: String, root_key: String },
+    #[error("Mapper directories mappers/{first} and mappers/{second} both use the environment variable prefix {prefix}; rename one of them")]
+    EnvPrefixCollision {
+        first: String,
+        second: String,
+        prefix: String,
+    },
     #[error("A config source is already mounted at prefix '{0}'")]
     DuplicatePrefix(String),
+    #[error("Not writing '{key}', as the {cloud} configuration is still in tedge.toml; run 'tedge config upgrade' to move it to mappers/{cloud}/mapper.toml first")]
+    CloudConfigInTedgeToml { key: String, cloud: String },
+    #[error("Changing '{key}' would delete these settings from {path}:\n{}\nRun the command again with --force to delete them", format_deleted(deleted))]
+    ChangeDeletesKeys {
+        key: String,
+        path: camino::Utf8PathBuf,
+        /// Each key the change would delete, with why it can't be kept
+        deleted: Vec<(String, String)>,
+    },
+    #[error("Not writing {path}, as it has keys this schema doesn't know: {}", keys.join(", "))]
+    UnknownKeysInFile {
+        path: camino::Utf8PathBuf,
+        keys: Vec<String>,
+    },
+    #[error("Failed to write {path}: {reason}")]
+    WriteFile {
+        path: camino::Utf8PathBuf,
+        reason: String,
+    },
+    #[error("Failed to load {path}: {reason}")]
+    InvalidFile {
+        path: camino::Utf8PathBuf,
+        reason: String,
+    },
     #[error("I/O error: {0}")]
     IoError(String),
 }
@@ -151,38 +183,40 @@ pub fn config_unset<T: for<'a> Facet<'a>>(dto: &mut T, key: &str) -> Result<(), 
     poke_dotted_key(dto, key, FieldAction::Unset)
 }
 
-/// Applies the registered `add` semantics for the field at `key`.
+/// Applies the registered `add` semantics for the field at `key`, starting
+/// from `current`, the value `key` reads as
 pub fn config_add<T: for<'a> Facet<'a>>(
     dto: &mut T,
     key: &str,
+    current: Option<&str>,
     value: &str,
     registry: &AppendRemoveRegistry,
 ) -> Result<(), ConfigError> {
     validate_key(T::SHAPE, key)?;
-    let current = config_get(dto, key)?;
     let vtable = registry
         .get_for_key(T::SHAPE, key)
         .unwrap_or_else(|| panic!("No AppendRemoveItem registered for field '{key}'"));
-    let result = (vtable.append_str)(current.as_deref(), value)?;
+    let result = (vtable.append_str)(current, value)?;
     match result {
         Some(v) => config_set(dto, key, &v),
         None => config_unset(dto, key),
     }
 }
 
-/// Applies the registered `remove` semantics for the field at `key`.
+/// Applies the registered `remove` semantics for the field at `key`, starting
+/// from `current`, the value `key` reads as
 pub fn config_remove<T: for<'a> Facet<'a>>(
     dto: &mut T,
     key: &str,
+    current: Option<&str>,
     value: &str,
     registry: &AppendRemoveRegistry,
 ) -> Result<(), ConfigError> {
     validate_key(T::SHAPE, key)?;
-    let current = config_get(dto, key)?;
     let vtable = registry
         .get_for_key(T::SHAPE, key)
         .unwrap_or_else(|| panic!("No AppendRemoveItem registered for field '{key}'"));
-    let result = (vtable.remove_str)(current.as_deref(), value)?;
+    let result = (vtable.remove_str)(current, value)?;
     match result {
         Some(v) => config_set(dto, key, &v),
         None => config_unset(dto, key),
@@ -219,6 +253,30 @@ pub fn list_keys(shape: &'static Shape, prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// Lists the old names a config file may still use for keys, as dotted keys
+///
+/// These are fields renamed within their group, which keep their old name as
+/// a facet `alias` so files written before the rename still read.
+pub fn list_file_aliases(shape: &'static Shape, prefix: &str) -> Vec<String> {
+    let Some(fields) = get_struct_fields(shape) else {
+        return Vec::new();
+    };
+    let mut aliases = Vec::new();
+    for field in fields {
+        let inner_shape = match field.shape().def {
+            Def::Option(opt_def) => opt_def.t,
+            _ => field.shape(),
+        };
+        if is_config_group(inner_shape) {
+            let group_key = dotted_key(prefix, field_key_name(field));
+            aliases.extend(list_file_aliases(inner_shape, &group_key));
+        } else if let Some(alias) = field.alias {
+            aliases.push(dotted_key(prefix, alias));
+        }
+    }
+    aliases
+}
+
 /// Lists config keys with their help text and example values.
 ///
 /// Examples are read from `tedge::example` facet attributes on each field.
@@ -249,10 +307,16 @@ fn format_invalid_value(
         ValueOrigin::Root => format!(
             "'{key}' falls back to the root config key '{source_key}', whose value '{value}' is not valid: {reason}"
         ),
-        ValueOrigin::Explicit if source_key == key => {
+        ValueOrigin::Environment { variable } if source_key == key => {
+            format!("Invalid value for '{key}' from {variable}: '{value}' — {reason}")
+        }
+        ValueOrigin::Environment { variable } => format!(
+            "'{key}' is not set, so it falls back to '{source_key}', whose value '{value}' from {variable} is not valid: {reason}"
+        ),
+        ValueOrigin::Explicit | ValueOrigin::File { .. } if source_key == key => {
             format!("Invalid value for '{key}': '{value}' — {reason}")
         }
-        ValueOrigin::Explicit => format!(
+        ValueOrigin::Explicit | ValueOrigin::File { .. } => format!(
             "'{key}' is not set, so it falls back to '{source_key}', whose value '{value}' is not valid: {reason}"
         ),
         ValueOrigin::SchemaDefault if source_key == key => format!(
@@ -289,6 +353,14 @@ pub(crate) fn format_cycle(cycle: &[String]) -> String {
     let tail = cycle[cycle.len() - 3..].join(SEPARATOR);
     let elided = cycle.len() - 7;
     format!("{head}{SEPARATOR}... ({elided} more){SEPARATOR}{tail}")
+}
+
+fn format_deleted(deleted: &[(String, String)]) -> String {
+    let lines: Vec<_> = deleted
+        .iter()
+        .map(|(key, reason)| format!("  {key}: {reason}"))
+        .collect();
+    lines.join("\n")
 }
 
 fn format_known(known: &[String]) -> String {
@@ -415,9 +487,27 @@ fn parse_to_value(
             .parse_from_str(value)
             // The value is parsed on its own, so the reflection path is always the
             // root of that value and adds nothing to the message
-            .map_err(|e| ConfigError::ParseError(format!("{}", e.kind)))?
+            .map_err(|e| {
+                let reason = e.kind.to_string();
+                ConfigError::ParseError(match enum_values(shape) {
+                    Some(values) => format!("{reason}, expected one of: {}", values.join(", ")),
+                    None => reason,
+                })
+            })?
             .build(),
     ))
+}
+
+/// The values a fieldless enum accepts, which facet's parse error doesn't list
+fn enum_values(shape: &Shape) -> Option<Vec<&'static str>> {
+    let facet::Type::User(facet::UserType::Enum(enum_type)) = shape.ty else {
+        return None;
+    };
+    let variants = enum_type.variants;
+    variants
+        .iter()
+        .all(|v| v.data.fields.is_empty())
+        .then(|| variants.iter().map(|v| v.effective_name()).collect())
 }
 
 /// Builds an all-unset group so a nested key has somewhere to live.
@@ -425,6 +515,7 @@ fn default_group(shape: &'static Shape) -> HeapValue<'static, false> {
     expect_reflect(expect_reflect(alloc_shape(shape).set_default()).build())
 }
 
+#[allow(unsafe_code)]
 fn alloc_shape(shape: &'static Shape) -> Partial<'static, false> {
     // SAFETY: `shape` is reached by walking the shape tree of a `Facet` type,
     // so it describes a real type
@@ -571,7 +662,7 @@ fn field_examples(field: &facet::Field) -> Vec<&'static str> {
     field
         .attributes
         .iter()
-        .filter(|a| a.ns == Some(attrs::NS) && a.key == "example")
+        .filter(|a| a.ns() == Some(attrs::NS) && a.key() == "example")
         .filter_map(|a| a.get_as::<&str>().copied())
         .collect()
 }
@@ -635,7 +726,7 @@ fn is_schema_root(shape: &Shape) -> bool {
     shape
         .attributes
         .iter()
-        .any(|a| a.ns == Some(attrs::NS) && a.key == "schema_root")
+        .any(|a| a.ns() == Some(attrs::NS) && a.key() == "schema_root")
 }
 
 fn list_keys_recursive(shape: &'static Shape, prefix: &str, entries: &mut Vec<KeyEntry>) {
@@ -677,6 +768,18 @@ mod tests {
         assert_eq!(
             invalid("mqtt.port", "mqtt.port", ValueOrigin::Explicit).to_string(),
             "Invalid value for 'mqtt.port': '188x' — invalid digit found in string"
+        );
+    }
+
+    #[test]
+    fn an_inherited_invalid_value_from_the_environment_names_the_variable() {
+        let origin = ValueOrigin::Environment {
+            variable: "TEDGE_MQTT_PORT".into(),
+        };
+        assert_eq!(
+            invalid("mqtt.tls_port", "mqtt.port", origin).to_string(),
+            "'mqtt.tls_port' is not set, so it falls back to 'mqtt.port', whose value \
+             '188x' from TEDGE_MQTT_PORT is not valid: invalid digit found in string"
         );
     }
 

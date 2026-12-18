@@ -362,30 +362,31 @@ impl EntityStore {
     /// If an entity is a service, its parent device is also auto-registered if it's
     /// not already registered.
     ///
-    /// It returns MQTT register messages for the given entities to be published
-    /// by the mapper, so other components can also be aware of a new device
-    /// being registered.
+    /// It returns, for each auto-registered entity, any pending entities registered along with it,
+    /// as returned by [EntityStore::update]: the auto-registered entity itself,
+    /// followed by any of its pending descendants that are now registered too.
+    /// The registration messages of the auto-registered entities are meant to be published,
+    /// so other components can also be aware of a new device being registered.
     pub fn auto_register_entity(
         &mut self,
         entity_topic_id: &EntityTopicId,
-    ) -> Result<Vec<EntityRegistrationMessage>, entity_store::Error> {
+    ) -> Result<Vec<Vec<RegisteredEntityData>>, entity_store::Error> {
         let auto_entities = default_topic_schema::parse(entity_topic_id);
         if auto_entities.is_empty() {
             return Err(Error::NonDefaultTopicScheme(entity_topic_id.clone()));
         };
 
-        let mut register_messages = vec![];
+        let mut registered = vec![];
         for auto_entity in auto_entities {
             // Skip any already registered entity
             if auto_entity.r#type != EntityType::MainDevice
                 && self.get(&auto_entity.topic_id).is_none()
             {
-                register_messages.push(auto_entity.clone());
-                self.update(auto_entity)?;
+                registered.push(self.update(auto_entity)?);
             }
         }
 
-        Ok(register_messages)
+        Ok(registered)
     }
 
     /// Recursively deregister an entity, its child devices and services
@@ -415,16 +416,6 @@ impl EntityStore {
         }
 
         Ok(removed_entities)
-    }
-
-    pub fn get_twin_fragment(
-        &self,
-        topic_id: &EntityTopicId,
-        fragment_key: &str,
-    ) -> Option<&JsonValue> {
-        self.entities
-            .get(topic_id)
-            .and_then(|entity| entity.twin_data.get(fragment_key))
     }
 
     /// Updates the entity twin data with the provided fragment data.
@@ -464,14 +455,6 @@ impl EntityStore {
         }
 
         Ok(true)
-    }
-
-    pub fn get_twin_fragments(
-        &mut self,
-        topic_id: &EntityTopicId,
-    ) -> Result<&Map<String, JsonValue>, entity_store::Error> {
-        let entity = self.try_get(topic_id)?;
-        Ok(&entity.twin_data)
     }
 
     pub fn set_twin_fragments(
@@ -1022,30 +1005,33 @@ impl EntityRegistrationMessage {
         }
     }
 
-    // TODO: manual serialize impl
-    pub fn to_mqtt_message(mut self, mqtt_schema: &MqttSchema) -> MqttMessage {
+    pub fn to_mqtt_message(self, mqtt_schema: &MqttSchema) -> MqttMessage {
+        let message = self.to_json();
+        let message_topic = mqtt_schema.topic_for(&self.topic_id, &Channel::EntityMetadata);
+        MqttMessage::new(&message_topic, message).with_retain()
+    }
+
+    /// The JSON payload of this registration message
+    pub fn to_json(&self) -> String {
         let mut props = serde_json::Map::new();
 
         props.insert("@type".to_string(), self.r#type.to_string().into());
 
-        if let Some(external_id) = self.external_id {
+        if let Some(external_id) = &self.external_id {
             props.insert("@id".to_string(), external_id.as_ref().to_string().into());
         }
 
-        if let Some(parent) = self.parent {
+        if let Some(parent) = &self.parent {
             props.insert("@parent".to_string(), parent.to_string().into());
         }
 
-        if let Some(health_endpoint) = self.health_endpoint {
+        if let Some(health_endpoint) = &self.health_endpoint {
             props.insert("@health".to_string(), health_endpoint.to_string().into());
         }
 
-        props.append(&mut self.twin_data);
+        props.extend(self.twin_data.clone());
 
-        let message = serde_json::to_string(&props).unwrap();
-
-        let message_topic = mqtt_schema.topic_for(&self.topic_id, &Channel::EntityMetadata);
-        MqttMessage::new(&message_topic, message).with_retain()
+        serde_json::to_string(&props).unwrap()
     }
 }
 
@@ -1313,7 +1299,7 @@ mod tests {
     )]
     #[test_case(
         ListFilters::default()
-            .root("device/child2//".parse().unwrap()), 
+            .root("device/child2//".parse().unwrap()),
         BTreeSet::from([
             "device/child2//",
             "device/child2/service/service20",
@@ -1330,7 +1316,7 @@ mod tests {
     )]
     #[test_case(
         ListFilters::default()
-            .parent("device/child2//".parse().unwrap()), 
+            .parent("device/child2//".parse().unwrap()),
         BTreeSet::from([
             "device/child2/service/service20",
             "device/child2/service/service21",
@@ -1342,7 +1328,7 @@ mod tests {
     )]
     #[test_case(
         ListFilters::default()
-            .r#type(EntityType::ChildDevice), 
+            .r#type(EntityType::ChildDevice),
         BTreeSet::from([
             "device/child0//",
             "device/child1//",
@@ -1360,7 +1346,7 @@ mod tests {
     )]
     #[test_case(
         ListFilters::default()
-            .r#type(EntityType::Service), 
+            .r#type(EntityType::Service),
         BTreeSet::from([
             "device/main/service/service0",
             "device/main/service/service1",
@@ -1374,7 +1360,7 @@ mod tests {
     #[test_case(
         ListFilters::default()
             .root("device/child2//".parse().unwrap())
-            .r#type(EntityType::ChildDevice), 
+            .r#type(EntityType::ChildDevice),
         BTreeSet::from([
             "device/child2//",
             "device/child20//",
@@ -1389,7 +1375,7 @@ mod tests {
     #[test_case(
         ListFilters::default()
             .parent("device/child2//".parse().unwrap())
-            .r#type(EntityType::ChildDevice), 
+            .r#type(EntityType::ChildDevice),
         BTreeSet::from([
             "device/child20//",
             "device/child21//",
@@ -1399,19 +1385,19 @@ mod tests {
     )]
     #[test_case(
         ListFilters::default()
-            .parent("device/child2/service/service20".parse().unwrap()), 
+            .parent("device/child2/service/service20".parse().unwrap()),
         BTreeSet::new();
         "children_of_service_is_empty"
     )]
     #[test_case(
         ListFilters::default()
-            .parent("device/child2100//".parse().unwrap()), 
+            .parent("device/child2100//".parse().unwrap()),
         BTreeSet::new();
         "children_of_leaf_child_is_empty"
     )]
     #[test_case(
         ListFilters::default()
-            .root("device/child2100//".parse().unwrap()), 
+            .root("device/child2100//".parse().unwrap()),
         BTreeSet::from([
             "device/child2100//",
         ]);
@@ -1419,7 +1405,7 @@ mod tests {
     )]
     #[test_case(
         ListFilters::default()
-            .root("device/child2/service/service20".parse().unwrap()), 
+            .root("device/child2/service/service20".parse().unwrap()),
         BTreeSet::from([
             "device/child2/service/service20",
         ]);
@@ -1603,15 +1589,16 @@ mod tests {
         assert_eq!(
             res,
             [
-                EntityRegistrationMessage {
+                vec![EntityRegistrationMessage {
                     topic_id: EntityTopicId::from_str("device/child1//").unwrap(),
                     r#type: EntityType::ChildDevice,
                     external_id: None,
                     parent: Some(EntityTopicId::from_str("device/main//").unwrap()),
                     health_endpoint: None,
                     twin_data: json!({ "name": "child1" }).as_object().unwrap().to_owned(),
-                },
-                EntityRegistrationMessage {
+                }
+                .into()],
+                vec![EntityRegistrationMessage {
                     topic_id: EntityTopicId::from_str("device/child1/service/service1").unwrap(),
                     r#type: EntityType::Service,
                     external_id: None,
@@ -1622,6 +1609,7 @@ mod tests {
                         .unwrap()
                         .to_owned(),
                 }
+                .into()]
             ]
         );
     }
@@ -1636,15 +1624,45 @@ mod tests {
 
         assert_eq!(
             res,
-            [EntityRegistrationMessage {
+            [vec![EntityRegistrationMessage {
                 topic_id: EntityTopicId::from_str("device/child2//").unwrap(),
                 r#type: EntityType::ChildDevice,
                 external_id: None,
                 parent: Some(EntityTopicId::from_str("device/main//").unwrap()),
                 health_endpoint: None,
                 twin_data: json!({ "name": "child2" }).as_object().unwrap().to_owned(),
-            },]
+            }
+            .into()]]
         );
+    }
+
+    #[test]
+    fn auto_register_returns_pending_children() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut store = new_entity_store(&temp_dir, true);
+
+        // A nested child registered before its parent is pending until the parent is registered
+        let child_topic_id = EntityTopicId::default_child_device("child1").unwrap();
+        let nested_child_topic_id = EntityTopicId::default_child_device("child11").unwrap();
+        let nested_child = EntityRegistrationMessage::new_custom(
+            nested_child_topic_id.clone(),
+            EntityType::ChildDevice,
+        )
+        .with_parent(child_topic_id.clone());
+        assert!(store.update(nested_child).unwrap().is_empty());
+
+        let res = store.auto_register_entity(&child_topic_id).unwrap();
+
+        let registered: Vec<Vec<_>> = res
+            .iter()
+            .map(|entities| {
+                entities
+                    .iter()
+                    .map(|entity| entity.reg_message.topic_id.clone())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(registered, [vec![child_topic_id, nested_child_topic_id]]);
     }
 
     #[test]
@@ -2125,7 +2143,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            store.get_twin_fragment(&topic_id, "foo"),
+            store.get(&topic_id).unwrap().twin_data.get("foo"),
             Some(&json!("bar"))
         );
 
@@ -2151,7 +2169,7 @@ mod tests {
 
         let store = new_entity_store(&temp_dir, false);
 
-        assert_eq!(store.get_twin_fragment(&topic_id, "foo"), None);
+        assert_eq!(store.get(&topic_id).unwrap().twin_data.get("foo"), None);
     }
 
     #[test]
